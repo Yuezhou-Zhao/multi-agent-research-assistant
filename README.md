@@ -2,15 +2,7 @@
 
 ![tests](https://github.com/Yuezhou-Zhao/multi-agent-research-assistant/actions/workflows/ci.yml/badge.svg)
 
-A production-minded research assistant that answers technical questions by
-retrieving across arXiv and the web, drafting a cited synthesis, and
-**self-correcting through a three-layer verification cascade** that keeps
-LLM cost bounded by construction.
-
-Built with `gpt-4o-mini` as the only API-side language model — no managed
-vector database, no opaque orchestration layer.
-
-> **Author:** Yuezhou Zhao
+This assistant searches arXiv and the web, drafts an answer with citations, and checks each sentence against the retrieved sources. If a claim lacks support, the reviewer can send the draft back for revision. Each query has a budget of 15 LLM calls.
 
 ## Benchmark highlights
 
@@ -21,48 +13,17 @@ vector database, no opaque orchestration layer.
 | Sentence checks resolved without an LLM judge | **58.3% (35/60)** | 18 approved, 17 rejected, 25 escalated across 10 queries |
 | Estimated worst-case LLM cost | **~$0.016/query** | Estimate under the enforced 15-call budget |
 
-The resolution rate measures how often the verifier skips the LLM judge. Accuracy requires labeled data. See [evaluation results](docs/results.md) for the separate labeled evaluation, baselines and limitations.
+The router results come from a separate LoRA experiment on Apple Silicon. The default app still uses GPT-4o mini for routing.
 
-## Why this project
-
-Most RAG systems either invoke an LLM to verify every generated claim, at
-significant cost, or perform no verification at all. This project
-investigates whether **a cheap-first verification cascade can close that
-gap** — resolving most sentence-level verdicts with zero-LLM checks and
-escalating only genuinely uncertain cases to an LLM judge — **under a hard
-upper bound on cost** (≤ 15 calls per query, ~$0.016 worst case).
-
-## What happens to one query
-
-```
-"How does chain-of-thought prompting work?"
-       │
-       ▼   Planner    — split into focused sub-questions
-       ▼   Retrieval  — arXiv + Web searched in parallel
-       ▼   Writer     — draft an answer with [1][2] citations
-       ▼   Critic     — verify each sentence; may reject and retry
-       ▼
-  Cited answer  (low-confidence sentences flagged 🚩)
-```
+The 58.3% figure measures how often the verifier reached a decision without calling the judge. It comes from 10 queries and does not measure correctness. See [evaluation results](docs/results.md) for the labeled tests and limitations.
 
 ## Demo
 
 ![Approved answer: Gamma red-flags on suspect sentences, real resolved citations](docs/img/demo_answer.png)
 
-*A real query end-to-end: the Critic approves after one visible rollback; 🚩
-marks the sentences Gamma's L1 flagged as likely-hallucinated (2 of 6 in this
-run), and the Writer's `[N]` index citations arrive resolved to real arXiv
-IDs by the Finalizer.*
+In this run, the reviewer requested one revision and flagged two of six sentences for low confidence. The finalizer resolves numbered citations to arXiv IDs.
 
-The Chainlit UI visualizes the run as it happens:
-
-- a **nested execution trace** — every node expandable, including each
-  rollback iteration when the Critic sends the draft back
-- a **live metrics panel** — budget used vs. cap, LLM calls saved by the
-  cascade, coverage score, and the per-band cascade counts
-- **🚩 inline highlighting** of the sentences the guardrail flagged as
-  low-confidence
-- resolved **`[N]` → arXiv ID** citations in the final answer
+The Chainlit interface shows the execution trace, revisions, remaining call budget and verification decisions as the query runs.
 
 <details>
 <summary>Live metrics panel + execution trace, and the whole run animated</summary>
@@ -75,28 +36,25 @@ The Chainlit UI visualizes the run as it happens:
 
 ## Architecture
 
-![System overview — pipeline, three-layer cascade, and measured results](docs/system_overview.svg)
+![System overview with pipeline, three-layer cascade, and measured results](docs/system_overview.svg)
 
 - **Parallel retrieval (multi-agent).** The arXiv and web sub-agents own
   disjoint tool sets, run concurrently via LangGraph's `Send` API, and write
   to non-overlapping state slices; results merge only at a fan-in node.
-  (Concurrency is async within one process — the independence is about
-  tools and state, not distributed infrastructure.)
+  Both run asynchronously in one process.
 - **Tool execution over MCP.** The web sub-agent's tools (`tavily_search`,
   `url_scraper`) run in a standalone FastMCP server
   ([`mcp_servers/web_research.py`](mcp_servers/web_research.py)) reached over
   stdio, discovered via `list_tools` at connect time rather than imported.
   Costs +1.5 ms p50/call ([benchmark](scripts/bench_mcp_overhead.py)) and falls
-  back in-process if unreachable. FAISS retrieval stayed in-process — it is the
-  latency-critical path.
+  back in-process if unreachable. FAISS stays in process to minimize retrieval latency.
 - **Shared-state synthesis.** Planner, Writer, and Critic share one state
   on purpose: their data dependencies are tight, and separate agents would
   add serialization overhead for no benefit.
 - **Hybrid retrieval pipeline.** The retriever combines lexical (BM25) and
   semantic (FAISS) search, fuses the two rankings with reciprocal-rank
   fusion, then reranks with a cross-encoder over parent-child chunks
-  (128-token children for recall, 512-token parents for context —
-  hand-written, ~50 lines). BGE-reranker-v2-m3 was the original reranker;
+  (128-token children for recall, 512-token parents for context). BGE-reranker-v2-m3 was the original reranker;
   it measured over the 500 ms/query latency budget on real chunks, so the
   shipped default is `ms-marco-MiniLM-L-6-v2` (BGE stays available via a
   constructor arg).
@@ -122,26 +80,24 @@ sentences ever reach an LLM:
    L3  LLM judge                 1 API call       → final verdict
 ```
 
-1. **L1 — Gamma guardrail** ([`evaluation/gamma_guardrail.py`](evaluation/gamma_guardrail.py)):
+1. **L1 · Gamma guardrail** ([`evaluation/gamma_guardrail.py`](evaluation/gamma_guardrail.py)):
    a calibrated embedding-distance score, ~2 ms, zero LLM. Resolves the
    confident approve/reject bands outright.
-2. **L2a — citation structural check** ([`evaluation/citation_check.py`](evaluation/citation_check.py)):
+2. **L2a · citation structural check** ([`evaluation/citation_check.py`](evaluation/citation_check.py)):
    the Writer cites by *index* `[1..N]` and the Finalizer resolves indices
-   to real arXiv IDs afterward — a fabricated identifier is impossible by
-   construction.
-3. **L2b — citation grounding** ([`evaluation/citation_grounding.py`](evaluation/citation_grounding.py)):
+   to real arXiv IDs from the retrieved records.
+3. **L2b · citation grounding** ([`evaluation/citation_grounding.py`](evaluation/citation_grounding.py)):
    `cosine(sentence, cited chunks)` catches citations that point at a real
-   but *wrong* paper — a failure mode found by hand-labeling 65 sentences
-   (36 were misattributed). Precision 0.89 / recall 0.62 against those
+   but *wrong* paper. Of 65 manually labeled sentences, 36 had misattributed citations. Precision 0.89 / recall 0.62 against those
    labels, zero LLM.
-4. **L3 — LLM judge**: runs only on the unresolved band, only while the
+4. **L3 · LLM judge**: runs only on the unresolved band, only while the
    budget allows.
 
 Loop control is bounded on three axes: outer circuit breaker (max 3
 rollbacks) + inner refinement (max 1) + global LLM budget (max 15 calls).
 One design decision worth reading: the grounding threshold that maximized
 F1 (0.82) made the correction loop non-convergent in live runs, so the
-shipped value is 0.70 — the sweep and the reasoning are in
+shipped value is 0.70. See the threshold sweep in
 [docs/results.md](docs/results.md#choosing-the-grounding-threshold).
 
 ## Local-inference extension: distilling the router
@@ -156,10 +112,8 @@ set:
 | route accuracy | 0.854 | 0.446 | **0.838** |
 | latency p95 | 5.90 s | 0.58 s | **1.15 s** |
 
-The zero-shot control shows the fine-tuning did the work (+39.2 points).
-The wins are latency and on-device independence — the dollar saving at
-this call volume is negligible, and the student inherits the teacher's
-weakness on the `both` class. Full write-up:
+Fine-tuning improved accuracy by 39.2 percentage points over zero-shot Qwen.
+The local router reduced latency but saved little money at this volume. Both models struggled with queries requiring both sources. See
 [`experiments/lora_supervisor/RESULTS.md`](experiments/lora_supervisor/RESULTS.md).
 
 **Note on the serving path:** the shipped app keeps the gpt-4o-mini
@@ -219,9 +173,7 @@ both ports.
 
 ## Testing
 
-**115 automated tests** — 110 run without any API key; 5 live-LLM
-integration tests auto-skip when `OPENAI_API_KEY` is absent, so CI stays
-green.
+Of **115 automated tests**, 110 run without an API key. The five live integration tests skip automatically when `OPENAI_API_KEY` is absent.
 
 ```bash
 pytest -q
@@ -264,7 +216,7 @@ docs/results.md     full evaluation write-up
 ## Known limitations
 
 - **Semantic Illusion.** Embedding similarity can't reliably detect
-  semantically plausible hallucinations — e.g. citing the wrong paper from
+  semantically plausible hallucinations, such as citing the wrong paper from
   the same subfield, which sits in the same embedding neighborhood as the
   right one. Addressing this needs NLI or an LLM judge.
 - **HyDE showed no measurable retrieval win** at n=10 (the aggregate
@@ -286,14 +238,7 @@ Each open limitation has a concrete follow-up experiment:
   estimate, not a directional one.
 - **NLI-based grounding.** L2b's embedding similarity can't separate a
   correctly-cited from a wrongly-cited same-subfield paper (the embedding
-  ceiling). Replace the cosine check with an NLI model — testing whether
-  the cited chunk *entails* the sentence — to attack the same-subfield
-  misattribution the embedding signal misses.
-- **Targeted rollback feedback.** Rollbacks currently hand the Writer the
-  whole draft for a global rewrite. Appending the specific L2b failures
-  instead ("sentence K cited [J] but isn't supported by it — rewrite only
-  that sentence, or drop the citation") would turn retries into local
-  edits — and may make the F1-optimal 0.82 threshold convergent enough to
-  ship, recovering the recall that 0.70 trades away.
+  ceiling). Test whether an NLI model can identify claims that a related paper does not support.
+- **Targeted rollback feedback.** Send the Writer only the sentences that failed grounding and their cited passages. Test whether localized edits let the correction loop converge at the higher 0.82 threshold.
 
 Full evaluation write-up: [docs/results.md](docs/results.md).
