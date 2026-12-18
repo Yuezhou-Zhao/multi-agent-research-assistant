@@ -12,6 +12,17 @@ vector database, no opaque orchestration layer.
 
 > **Author:** Yuezhou Zhao
 
+## Benchmark highlights
+
+| Metric | Result | Comparison or scope |
+| --- | --- | --- |
+| Router accuracy | **44.6% → 83.8%** | Zero-shot vs. LoRA-tuned Qwen2.5-1.5B on 130 held-out queries |
+| Router p95 latency | **5.90 s → 1.15 s** | GPT-4o mini API vs. local LoRA router |
+| Sentence checks resolved without an LLM judge | **58.3% (35/60)** | 18 approved, 17 rejected, 25 escalated across 10 queries |
+| Estimated worst-case LLM cost | **~$0.016/query** | Estimate under the enforced 15-call budget |
+
+The resolution rate measures how often the verifier skips the LLM judge. Accuracy requires labeled data. See [evaluation results](docs/results.md) for the separate labeled evaluation, baselines and limitations.
+
 ## Why this project
 
 Most RAG systems either invoke an LLM to verify every generated claim, at
@@ -61,17 +72,6 @@ The Chainlit UI visualizes the run as it happens:
 ![The run animated: status planning → researching → writing → reviewing → approved](docs/img/demo_run.gif)
 
 </details>
-
-## Headline results
-
-| | |
-|---|---|
-| **LLM budget** | ≤ 15 calls/query, enforced — worst-case ~$0.016/query; degraded answers are flagged, never silently truncated |
-| **Zero-LLM resolution** | 58.3% of sentences verified with zero LLM calls — the cheap-first cascade settles most verdicts before the judge is ever invoked |
-| **Hallucination detection** | F1 0.50 → 0.562 vs. the guardrail alone (oracle-judge ceiling: 0.600) |
-| **Router distillation** | 0.446 → 0.838 route accuracy — distilled from gpt-4o-mini into a 1.5B on-device model, within 1.6 pt of the teacher at ~5× lower p95 latency |
-
-Full tables, methodology, and the negative results: **[docs/results.md](docs/results.md)**.
 
 ## Architecture
 
